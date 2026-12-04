@@ -176,9 +176,9 @@ def set_data(df, seconds=None):
 # ================= v2: UI ตามแบบ Wireframe (เมนูด้านข้าง 5 หน้า) =================
 import altair as alt
 
-PAGE_OV, PAGE_IM, PAGE_TX, PAGE_BG, PAGE_AI = "ภาพรวม", "นำเข้ารายการ", "ธุรกรรม", "งบประมาณ", "ที่ปรึกษา AI"
-PAGES = [PAGE_OV, PAGE_IM, PAGE_TX, PAGE_BG, PAGE_AI]
-ICONS = {PAGE_OV: "🏠", PAGE_IM: "📥", PAGE_TX: "🧾", PAGE_BG: "🎯", PAGE_AI: "🤖"}
+PAGE_OV, PAGE_IM, PAGE_TX, PAGE_BG, PAGE_AI = "ภาพรวม", "นำเข้ารายการ", "ธุรกรรม", "ตั้งรายได้และงบ", "ที่ปรึกษา AI"
+PAGES = [PAGE_BG, PAGE_IM, PAGE_OV, PAGE_TX, PAGE_AI]
+ICONS = {PAGE_OV: "🏠", PAGE_IM: "📥", PAGE_TX: "🧾", PAGE_BG: "⚙️", PAGE_AI: "🤖"}
 ALL_MONTHS = "ทุกเดือน"
 UNDATED = "ไม่ระบุวันที่"
 TX_COLS = ["date", "merchant", "amount", "memo", "category", "confidence", "ตรวจสอบ"]
@@ -293,7 +293,8 @@ ss.setdefault("budgets", {})
 ss.setdefault("goal", 0)
 ss.setdefault("qa", [])
 ss.setdefault("ver", 0)
-ss.setdefault("nav", PAGE_OV)
+ss.setdefault("nav", PAGE_BG)
+ss.setdefault("income", 0)
 
 
 # ---------- ตัวช่วย ----------
@@ -315,6 +316,7 @@ def load_sample():
     rows = [{"date": d, "merchant": m, "amount": a, "memo": mm, "category": c,
              "confidence": 0.6 if m == "โอนให้เพื่อน" else 1.0} for d, m, a, mm, c in SAMPLE2]
     set_data(normalize(rows))
+    ss["income"] = 0  # ข้อมูลตัวอย่างมีรายรับอยู่ในรายการแล้ว กันนับซ้ำ
     if not any(ss["budgets"].values()):
         ss["budgets"] = dict(SAMPLE_BUDGETS)
 
@@ -371,8 +373,26 @@ def current_view(df, month):
     return d if month is None else d[d["เดือน"] == month]
 
 
+def income_parts(view):
+    """รายได้แต่ละเดือน: ถ้ามีสลิปรายรับของเดือนนั้น ใช้ยอดจากสลิป ไม่เช่นนั้นใช้รายได้ที่ตั้งไว้
+    (ไม่นำมารวมกัน เพื่อกันนับรายได้ซ้ำ) คืนค่า (รวม, จำนวนเดือนที่ใช้สลิป, จำนวนเดือนที่ใช้ค่าที่ตั้งไว้)"""
+    setup = float(ss.get("income", 0))
+    buckets = sorted(set(view["เดือน"])) if ("เดือน" in view.columns and len(view)) else [None]
+    total, n_slip, n_setup = 0.0, 0, 0
+    for b in buckets:
+        part = view if b is None else view[view["เดือน"] == b]
+        imp = float(part.loc[part["category"] == INCOME, "amount"].sum())
+        if imp > 0:
+            total += imp
+            n_slip += 1
+        else:
+            total += setup
+            n_setup += 1 if setup else 0
+    return total, n_slip, n_setup
+
+
 def stats(view):
-    income = float(view.loc[view["category"] == INCOME, "amount"].sum())
+    income = income_parts(view)[0]
     spent = view[view["category"] != INCOME].groupby("category")["amount"].sum().sort_values(ascending=False)
     return income, spent
 
@@ -426,7 +446,10 @@ def page_overview():
 
     k = st.columns(4)
     n_in = int((view["category"] == INCOME).sum())
-    k[0].markdown(kpi_card("รายรับทั้งหมด", baht(income), f"{n_in} รายการรายรับ", "green"), unsafe_allow_html=True)
+    _, n_sl, n_su = income_parts(view)
+    src = ("จากสลิปรายรับ" if n_sl and not n_su else "จากรายได้ที่ตั้งไว้" if n_su and not n_sl
+           else "สลิปรายรับ + รายได้ที่ตั้งไว้" if n_sl and n_su else f"{n_in} รายการรายรับ")
+    k[0].markdown(kpi_card("รายรับทั้งหมด", baht(income), src, "green"), unsafe_allow_html=True)
     k[1].markdown(kpi_card("รายจ่ายทั้งหมด", baht(total), f"{len(view) - n_in} รายการรายจ่าย", "red"), unsafe_allow_html=True)
     if income > 0:
         k[2].markdown(kpi_card("เงินคงเหลือ", baht(balance), f"{balance / income:.0%} ของรายรับ",
@@ -482,6 +505,9 @@ def page_overview():
 # ---------- หน้า: นำเข้ารายการ ----------
 def page_import():
     header("นำเข้ารายการเดินบัญชี", "อัปโหลดสลิปหรือไฟล์ CSV เพื่อให้ AI วิเคราะห์และจัดหมวดหมู่รายจ่ายอัตโนมัติ")
+    if not ss.get("income") or not any(ss["budgets"].values()):
+        st.warning("ยังไม่ได้ตั้งรายได้และงบรายหมวด ควรตั้งก่อนนำเข้าสลิป เพื่อให้ระบบคำนวณเงินคงเหลือและเตือนเมื่อเกินงบได้")
+        st.button("ไปตั้งรายได้และงบ", on_click=goto, args=(PAGE_BG,), key="go_set_from_import")
     with st.container(border=True):
         tab1, tab2, tab3 = st.tabs(["📷 สลิป", "📄 รายการเดินบัญชี (CSV)", "🧪 ข้อมูลตัวอย่าง"])
         with tab1:
@@ -549,7 +575,7 @@ def page_import():
             st.button("โหลดข้อมูลตัวอย่าง", on_click=load_sample, key="load_sample_import")
     if ss.get("df") is not None:
         st.success(f"มีข้อมูลในระบบแล้ว {len(ss['df'])} รายการ")
-        st.button("ดูรายการธุรกรรม →", on_click=goto, args=(PAGE_TX,), type="primary")
+        st.button("ดูภาพรวม →", on_click=goto, args=(PAGE_OV,), type="primary")
 
     a, b = st.columns(2)
     a.markdown(
@@ -628,12 +654,17 @@ def page_tx():
 
 # ---------- หน้า: งบประมาณ ----------
 def page_budget():
-    month = header("จัดการงบประมาณ", "กำหนดวงเงินให้แต่ละหมวด และติดตามการใช้งานแบบเรียลไทม์", True)
+    month = header("ตั้งรายได้และงบประมาณ", "ขั้นตอนแรก: กำหนดรายได้ต่อเดือนและวงเงินแต่ละหมวด ก่อนนำเข้าสลิป", True)
     df = ss.get("df")
     budgets = ss["budgets"]
+    with st.container(border=True):
+        st.markdown("#### รายได้ต่อเดือน")
+        inc = st.number_input("รายได้ต่อเดือน (บาท)", min_value=0, value=int(ss.get("income", 0)), step=1000, key="income_in")
+        ss["income"] = int(inc)
+        st.caption("ใช้คำนวณเงินคงเหลือ ถ้านำเข้าสลิปรายรับ (เช่น เงินเดือนเข้า) ของเดือนไหน ระบบจะใช้ยอดจากสลิปของเดือนนั้นแทน ไม่นับซ้ำกับรายได้ที่ตั้งไว้")
     if df is None:
-        income, spent = 0.0, pd.Series(dtype=float)
-        st.info("ยังไม่มีข้อมูลรายจ่าย ตั้งงบไว้ก่อนได้ แล้วค่อยนำเข้ารายการที่หน้านำเข้ารายการ")
+        income, spent = float(ss["income"]), pd.Series(dtype=float)
+        st.info("ตั้งรายได้และงบไว้ก่อน แล้วไปขั้นต่อไป: นำเข้ารายการ")
     else:
         income, spent = stats(current_view(df, month))
     summary = st.empty()
@@ -666,6 +697,8 @@ def page_budget():
         st.markdown('<div class="alertbox" style="background:#FFF6E5;color:#B45309">ใกล้เต็มงบ: ' + ", ".join(near) + "</div>", unsafe_allow_html=True)
     if total_b and not over and not near:
         st.markdown('<div class="okbox">ทุกหมวดยังอยู่ในงบ</div>', unsafe_allow_html=True)
+    st.write("")
+    st.button("ไปขั้นต่อไป: นำเข้ารายการ →", on_click=goto, args=(PAGE_IM,), type="primary", key="go_import_from_set")
 
 
 # ---------- หน้า: ที่ปรึกษา AI ----------
