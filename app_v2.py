@@ -307,8 +307,9 @@ def goto(page):
     ss["nav"] = page
 
 
-def money_input(label, key, getter, setter, container=None, **kw):
-    """ช่องกรอกจำนวนเงินที่แสดงคอมม่าคั่นหลักพัน (ใช้ text_input แล้วจัดรูปแบบเอง) คืนค่าเป็นจำนวนเต็ม"""
+def money_input(label, key, getter, setter, container=None, show_label=True, step=500):
+    """ช่องกรอกจำนวนเงิน: แสดงคอมม่าคั่นหลักพัน พิมพ์เองได้ และมีปุ่ม − / + เพิ่มลดทีละ step บาท
+    คืนค่าเป็นจำนวนเต็ม"""
     box = container if container is not None else st
 
     def to_int():
@@ -320,9 +321,19 @@ def money_input(label, key, getter, setter, container=None, **kw):
         ss[key] = f"{n:,}"
         setter(n)
 
+    def bump(delta):
+        n = max(to_int() + delta, 0)
+        ss[key] = f"{n:,}"
+        setter(n)
+
     if key not in ss:
         ss[key] = f"{int(getter()):,}"
-    box.text_input(label, key=key, on_change=on_change, **kw)
+    if show_label:
+        box.markdown(f'<div style="font-size:.9rem;color:#14213D;margin-bottom:2px">{label}</div>', unsafe_allow_html=True)
+    dn, mid, up = box.columns([1, 3.2, 1])
+    dn.button("−", key=f"{key}_dn", on_click=bump, args=(-step,), use_container_width=True)
+    mid.text_input(label, key=key, on_change=on_change, label_visibility="collapsed")
+    up.button("+", key=f"{key}_up", on_click=bump, args=(step,), use_container_width=True)
     n = to_int()
     setter(n)
     return n
@@ -690,7 +701,7 @@ def page_budget():
     with st.container(border=True):
         st.markdown("#### รายได้ต่อเดือน")
         money_input("รายได้ประจำต่อเดือน (บาท)", "income_txt", lambda: ss.get("income", 0),
-                    lambda v: ss.__setitem__("income", v))
+                    lambda v: ss.__setitem__("income", v), step=1000)
         modes = ["add", "replace"]
         mode = st.radio("ถ้ามีสลิปรายรับ ให้นับอย่างไร", modes, index=modes.index(ss.get("income_mode")) if ss.get("income_mode") in modes else 0,
                         key="income_mode_in", format_func=lambda m: {
@@ -706,14 +717,14 @@ def page_budget():
     summary = st.empty()
     st.write("")
     for cat in EXPENSE_CATS:
-        c1, c2, c3, c4 = st.columns([2.2, 2, 3, 1.6])
+        c1, c2, c3, c4 = st.columns([2.0, 1.8, 2.0, 2.8])
         b = int(budgets.get(cat, 0))
         s = float(spent.get(cat, 0))
         c1.markdown(f'<div class="rowname">{cat}</div>', unsafe_allow_html=True)
         c2.markdown(f'<div class="rowtext">{baht(s)} / ' + (baht(b) if b > 0 else "ไม่ได้ตั้งงบ") + '</div>', unsafe_allow_html=True)
         c3.markdown(('<div style="padding-top:14px">' + bar_only(s, b) + '</div>') if b > 0 else "", unsafe_allow_html=True)
         budgets[cat] = money_input("งบ", f"budtxt_{cat}", lambda c=cat: budgets.get(c, 0),
-                                   lambda v, c=cat: budgets.__setitem__(c, v), container=c4, label_visibility="collapsed")
+                                   lambda v, c=cat: budgets.__setitem__(c, v), container=c4, show_label=False, step=500)
     ss["budgets"] = budgets
 
     total_b = sum(v for v in budgets.values() if v > 0)
