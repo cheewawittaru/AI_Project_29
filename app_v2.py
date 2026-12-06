@@ -1,4 +1,4 @@
-import io, json, os, time
+import io, json, os, re, time
 import pandas as pd
 import streamlit as st
 from google import genai
@@ -305,6 +305,27 @@ def baht(x):
 
 def goto(page):
     ss["nav"] = page
+
+
+def money_input(label, key, getter, setter, container=None, **kw):
+    """ช่องกรอกจำนวนเงินที่แสดงคอมม่าคั่นหลักพัน (ใช้ text_input แล้วจัดรูปแบบเอง) คืนค่าเป็นจำนวนเต็ม"""
+    box = container if container is not None else st
+
+    def to_int():
+        digits = re.sub(r"[^0-9]", "", str(ss.get(key, "")))
+        return int(digits) if digits else 0
+
+    def on_change():
+        n = to_int()
+        ss[key] = f"{n:,}"
+        setter(n)
+
+    if key not in ss:
+        ss[key] = f"{int(getter()):,}"
+    box.text_input(label, key=key, on_change=on_change, **kw)
+    n = to_int()
+    setter(n)
+    return n
 
 
 def set_data(df, seconds=None):
@@ -668,9 +689,8 @@ def page_budget():
     budgets = ss["budgets"]
     with st.container(border=True):
         st.markdown("#### รายได้ต่อเดือน")
-        inc = st.number_input("รายได้ประจำต่อเดือน (บาท)", min_value=0, value=int(ss.get("income", 0)), step=1000, key="income_in")
-        ss["income"] = int(inc)
-        st.caption(f"= {int(inc):,} บาทต่อเดือน")
+        money_input("รายได้ประจำต่อเดือน (บาท)", "income_txt", lambda: ss.get("income", 0),
+                    lambda v: ss.__setitem__("income", v))
         modes = ["add", "replace"]
         mode = st.radio("ถ้ามีสลิปรายรับ ให้นับอย่างไร", modes, index=modes.index(ss.get("income_mode")) if ss.get("income_mode") in modes else 0,
                         key="income_mode_in", format_func=lambda m: {
@@ -692,7 +712,8 @@ def page_budget():
         c1.markdown(f'<div class="rowname">{cat}</div>', unsafe_allow_html=True)
         c2.markdown(f'<div class="rowtext">{baht(s)} / ' + (baht(b) if b > 0 else "ไม่ได้ตั้งงบ") + '</div>', unsafe_allow_html=True)
         c3.markdown(('<div style="padding-top:14px">' + bar_only(s, b) + '</div>') if b > 0 else "", unsafe_allow_html=True)
-        budgets[cat] = int(c4.number_input("งบ", min_value=0, value=b, step=500, key=f"bud_{cat}", label_visibility="collapsed"))
+        budgets[cat] = money_input("งบ", f"budtxt_{cat}", lambda c=cat: budgets.get(c, 0),
+                                   lambda v, c=cat: budgets.__setitem__(c, v), container=c4, label_visibility="collapsed")
     ss["budgets"] = budgets
 
     total_b = sum(v for v in budgets.values() if v > 0)
@@ -776,9 +797,8 @@ def page_ai():
     with c2:
         with st.container(border=True):
             st.markdown("#### เป้าหมายการออม")
-            goal = st.number_input("เงินออมเป้าหมายต่อเดือน (บาท)", min_value=0, value=int(ss["goal"]), step=500, key="goal_in")
-            ss["goal"] = int(goal)
-            st.caption(f"= {int(goal):,} บาท")
+            goal = money_input("เงินออมเป้าหมายต่อเดือน (บาท)", "goal_txt", lambda: ss.get("goal", 0),
+                               lambda v: ss.__setitem__("goal", v))
             saved = max(balance, 0.0)
             st.markdown(f"ออมได้แล้ว (รายรับ − รายจ่าย): **{baht(saved)}**")
             if goal > 0:
