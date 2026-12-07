@@ -31,7 +31,9 @@ RULES = {
 
 SLIP_PROMPT = """อ่านเอกสารนี้ ซึ่งมีสลิปโอนเงินหนึ่งหรือหลายใบ
 ตอบเป็น JSON array เท่านั้น แต่ละสลิปเป็น 1 รายการ:
-[{"date": "", "merchant": "", "amount": 0, "memo": "", "category": "", "confidence": 0.0}]
+[{"date": "", "merchant": "", "amount": 0, "memo": "", "category": "", "confidence": 0.0, "reason": "", "alternatives": []}]
+reason คือเหตุผลสั้น ๆ 1 ประโยคที่ใช้เลือกหมวด (เช่น ชื่อร้านหรือบันทึกที่เป็นเบาะแส) ถ้าไม่มีข้อมูลบอกหมวดให้เขียนว่า "ในสลิปไม่มีข้อมูลบอกว่าโอนเพื่ออะไร"
+alternatives คือหมวดอื่นที่เป็นไปได้ไม่เกิน 2 หมวด (เลือกจากรายการหมวดที่กำหนดเท่านั้น) ถ้าไม่มีให้เป็น []
 date ให้ใช้รูปแบบ YYYY-MM-DD ถ้าในสลิปไม่มีวันที่ให้เว้นว่าง
 ปีในสลิปไทยมักเป็น พ.ศ. (เช่น 2569 หรือ 69) ให้แปลงเป็น ค.ศ. โดยลบ 543 (เช่น 2569 คือ 2026)
 หมวดที่เลือกได้: """ + ", ".join(CATS) + """
@@ -115,6 +117,10 @@ def extract_slips(data: bytes, mime: str):
 
 
 def apply_rules(merchant, memo):
+    learned = st.session_state.get("learned", {})
+    key = str(merchant).strip().lower()
+    if key and key in learned:
+        return learned[key]
     text = f"{merchant} {memo}".lower()
     for k, v in RULES.items():
         if k in text:
@@ -127,6 +133,7 @@ def classify_rows(df):
     df = df.reset_index(drop=True)
     cats = [apply_rules(m, mm) for m, mm in zip(df["merchant"], df["memo"])]
     conf = [1.0 if c else None for c in cats]
+    reasons = ["ตรงกับกฎร้านค้าหรือหมวดที่เคยยืนยัน" if c else "" for c in cats]
     todo = [i for i, c in enumerate(cats) if c is None]
     for s in range(0, len(todo), 50):
         idx = todo[s:s + 50]
@@ -135,26 +142,30 @@ def classify_rows(df):
             "จัดหมวดรายการเงินต่อไปนี้ (รูปแบบ: ลำดับ|ผู้รับหรือแหล่งที่มา|จำนวนเงินบาท|บันทึก)\n"
             f"หมวดที่เลือกได้: {', '.join(CATS)}\n"
             'ถ้าไม่แน่ใจให้ใช้ "โอนให้บุคคล/อื่นๆ" และให้ confidence ต่ำ\n'
-            'ตอบเป็น JSON array เท่านั้น: [{"i": 0, "category": "", "confidence": 0.0}]\n'
+            'ตอบเป็น JSON array เท่านั้น: [{"i": 0, "category": "", "confidence": 0.0, "reason": ""}] (reason คือเหตุผลสั้น ๆ 1 ประโยค)\n'
             f"รายการ:\n{lines}"
         )
         for d in parse_json(ask(prompt).text):
             i = int(d["i"])
             cats[i], conf[i] = d.get("category"), d.get("confidence", 0.5)
+            reasons[i] = d.get("reason", "")
     df["category"] = cats
     df["confidence"] = conf
+    df["reason"] = reasons
     return df
 
 
 def normalize(rows):
     df = pd.DataFrame(rows)
-    for c in ["date", "merchant", "amount", "memo", "category", "confidence"]:
+    for c in ["date", "merchant", "amount", "memo", "category", "confidence", "reason", "alternatives", "source"]:
         if c not in df:
             df[c] = None
-    df = df[["date", "merchant", "amount", "memo", "category", "confidence"]].copy()
+    df = df[["date", "merchant", "amount", "memo", "category", "confidence", "reason", "alternatives", "source"]].copy()
     df["amount"] = pd.to_numeric(df["amount"], errors="coerce").abs().fillna(0)
-    for c in ["date", "merchant", "memo"]:
+    for c in ["date", "merchant", "memo", "reason", "source"]:
         df[c] = df[c].fillna("").astype(str)
+    df["alternatives"] = df["alternatives"].apply(
+        lambda v: ", ".join(x for x in v if x in CATS) if isinstance(v, (list, tuple)) else (v if isinstance(v, str) else ""))
     df["confidence"] = pd.to_numeric(df["confidence"], errors="coerce").fillna(0.5)
     df["category"] = df["category"].where(df["category"].isin(CATS), OTHER)
     df["ตรวจสอบ"] = df["confidence"].apply(lambda x: "⚠️" if x < 0.7 else "")
@@ -180,6 +191,7 @@ PAGE_OV, PAGE_IM, PAGE_TX, PAGE_BG, PAGE_AI = "ภาพรวม", "นำเ�
 PAGES = [PAGE_BG, PAGE_IM, PAGE_OV, PAGE_TX, PAGE_AI]
 ICONS = {PAGE_OV: "🏠", PAGE_IM: "📥", PAGE_TX: "🧾", PAGE_BG: "⚙️", PAGE_AI: "🤖"}
 ALL_MONTHS = "ทุกเดือน"
+UNSURE = "ไม่ทราบ (เก็บเป็นอื่นๆ ไว้ตรวจทีหลัง)"
 UNDATED = "ไม่ระบุวันที่"
 TX_COLS = ["date", "merchant", "amount", "memo", "category", "confidence", "ตรวจสอบ"]
 
@@ -347,7 +359,10 @@ def set_data(df, seconds=None):
 
 def load_sample():
     rows = [{"date": d, "merchant": m, "amount": a, "memo": mm, "category": c,
-             "confidence": 0.6 if m == "โอนให้เพื่อน" else 1.0} for d, m, a, mm, c in SAMPLE2]
+             "confidence": 0.6 if m == "โอนให้เพื่อน" else 1.0,
+             "reason": "ในสลิปไม่มีข้อมูลบอกว่าโอนเพื่ออะไร" if m == "โอนให้เพื่อน" else "",
+             "alternatives": ["อาหารและเครื่องดื่ม", "ของใช้และซูเปอร์มาร์เก็ต"] if m == "โอนให้เพื่อน" else []}
+            for d, m, a, mm, c in SAMPLE2]
     set_data(normalize(rows))
     ss["income"] = 0  # ข้อมูลตัวอย่างมีรายรับอยู่ในรายการแล้ว กันนับซ้ำ
     if not any(ss["budgets"].values()):
@@ -407,24 +422,24 @@ def current_view(df, month):
 
 
 def income_parts(view):
-    """รายได้แต่ละเดือน มี 2 โหมด
-    add     = รายได้ประจำที่ตั้งไว้ + สลิปรายรับที่นำเข้า (เงินเข้าเพิ่ม เช่น เบิกกลางเดือน)
-    replace = ถ้าเดือนนั้นมีสลิปรายรับ ใช้ยอดจากสลิปอย่างเดียว ไม่เช่นนั้นใช้ค่าที่ตั้งไว้
-    คืนค่า (รวม, จำนวนเดือนที่มีสลิปรายรับถูกนับ, จำนวนเดือนที่ใช้ค่าที่ตั้งไว้)"""
+    """รายได้แต่ละเดือน = รายได้ประจำที่ตั้งไว้ + สลิปรายรับที่นำเข้า (เงินเข้าเพิ่ม เช่น เบิกกลางเดือน โบนัส)
+    กันนับซ้ำ: ถ้ามีสลิปรายรับที่ยอดเท่ากับรายได้ประจำ (เช่น สลิปเงินเดือน) จะไม่นับซ้ำ 1 ใบต่อเดือน
+    คืนค่า (รวม, จำนวนเดือนที่มีสลิปรายรับเพิ่ม, จำนวนเดือนที่ใช้รายได้ประจำ)"""
     setup = float(ss.get("income", 0))
-    mode = ss.get("income_mode", "add")
     buckets = sorted(set(view["เดือน"])) if ("เดือน" in view.columns and len(view)) else [None]
     total, n_slip, n_setup = 0.0, 0, 0
-    for b in buckets:
-        part = view if b is None else view[view["เดือน"] == b]
-        imp = float(part.loc[part["category"] == INCOME, "amount"].sum())
-        if mode == "replace" and imp > 0:
-            total += imp
-            n_slip += 1
-        else:
-            total += setup + imp
-            n_setup += 1 if setup else 0
-            n_slip += 1 if imp > 0 else 0
+    for bk in buckets:
+        part = view if bk is None else view[view["เดือน"] == bk]
+        amounts = [float(x) for x in part.loc[part["category"] == INCOME, "amount"]]
+        if setup > 0:
+            for i, x in enumerate(amounts):
+                if abs(x - setup) < 0.005:
+                    amounts.pop(i)
+                    break
+        extra = sum(amounts)
+        total += setup + extra
+        n_setup += 1 if setup > 0 else 0
+        n_slip += 1 if extra > 0 else 0
     return total, n_slip, n_setup
 
 
@@ -470,6 +485,54 @@ def fin_context(income, spent, budgets, month):
             f"หมวดที่เกินงบ (เกินกี่บาท): {fmt_dict(over) if over else 'ไม่มี'}")
 
 
+def confirm_row(i, selkey):
+    """กดยืนยันหมวดของรายการที่ AI ไม่มั่นใจ (เรียกจากปุ่ม)"""
+    base = ss["df"]
+    choice = ss.get(selkey)
+    if choice is None or i not in base.index:
+        return
+    if choice == UNSURE:
+        base.loc[i, "category"] = OTHER
+        base.loc[i, "ตรวจสอบ"] = "❓"
+        return
+    base.loc[i, "category"] = choice
+    base.loc[i, "confidence"] = 1.0
+    base.loc[i, "ตรวจสอบ"] = ""
+    mer = str(base.loc[i, "merchant"]).strip().lower()
+    if mer:
+        ss.setdefault("learned", {})[mer] = choice
+
+
+def review_card(i, r, base):
+    with st.container(border=True):
+        c_img, c_info = st.columns([1, 2])
+        src = str(r.get("source", ""))
+        img = ss.get("slip_images", {}).get(src) if src else None
+        if img:
+            c_img.image(img, use_container_width=True)
+        else:
+            c_img.caption("ไม่มีรูปสลิปต้นฉบับ" + (f" (ไฟล์: {src})" if src else " (รายการจากไฟล์ CSV หรือข้อมูลตัวอย่าง)"))
+        c_info.markdown(f"**{r['merchant'] or '(อ่านชื่อผู้รับไม่ได้)'}** • {baht(float(r['amount']))} • {r['date'] or 'ไม่มีวันที่'}")
+        if r["memo"]:
+            c_info.caption(f"บันทึกในสลิป: {r['memo']}")
+        guess = f"AI เดาว่า: {r['category']} (มั่นใจ {float(r['confidence']):.0%})"
+        if r.get("reason"):
+            guess += f" เพราะ {r['reason']}"
+        c_info.caption(guess)
+        if r.get("alternatives"):
+            c_info.caption("หมวดอื่นที่เป็นไปได้: " + str(r["alternatives"]))
+        mer = str(r["merchant"]).strip().lower()
+        if mer:
+            same = base[(base["merchant"].str.strip().str.lower() == mer) & (base["ตรวจสอบ"] == "")]
+            if len(same):
+                hist = ", ".join(f"{c} {n} ครั้ง" for c, n in same["category"].value_counts().head(3).items())
+                c_info.caption(f"ผู้รับ/ร้านนี้เคยถูกจัดเป็น: {hist}")
+        opts = CATS + [UNSURE]
+        sel_key = f"rv_sel_{i}"
+        c_info.selectbox("เลือกหมวดที่ถูกต้อง", opts, index=opts.index(r["category"]) if r["category"] in opts else 0, key=sel_key)
+        c_info.button("ยืนยันรายการนี้", key=f"rv_ok_{i}", on_click=confirm_row, args=(i, sel_key), type="primary")
+
+
 # ---------- หน้า: ภาพรวม ----------
 def page_overview():
     month = header("ภาพรวมการเงิน", "ติดตามรายรับ รายจ่าย และเป้าหมายการออมในที่เดียว", True)
@@ -485,6 +548,10 @@ def page_overview():
     total_budget = sum(b for b in budgets.values() if b > 0)
     used_b = sum(float(spent.get(c, 0)) for c, b in budgets.items() if b > 0)
 
+    n_un = int((view["ตรวจสอบ"] != "").sum())
+    if n_un:
+        st.info(f"มี {n_un} รายการที่ยังไม่ยืนยันหมวด ตัวเลขในภาพรวมอาจยังไม่ตรงจริง")
+        st.button("ไปตรวจที่หน้าธุรกรรม", on_click=goto, args=(PAGE_TX,), key="go_tx_review")
     k = st.columns(4)
     n_in = int((view["category"] == INCOME).sum())
     _, n_sl, n_su = income_parts(view)
@@ -559,8 +626,14 @@ def page_import():
                 try:
                     n_files = min(len(files), 30)
                     bar = st.progress(0.0, text="กำลังอ่านสลิป...")
+                    ss["slip_images"] = {}
                     for n, f in enumerate(files[:30], 1):
-                        rows += extract_slips(f.getvalue(), f.type or "application/pdf")
+                        got = extract_slips(f.getvalue(), f.type or "application/pdf")
+                        for r_ in got:
+                            r_["source"] = f.name
+                        rows += got
+                        if (f.type or "").startswith("image/"):
+                            ss["slip_images"][f.name] = f.getvalue()
                         bar.progress(n / n_files, text=f"อ่านแล้ว {n}/{n_files} ไฟล์")
                     df = normalize(rows)
                     df["category"] = [apply_rules(m, mm) or c for m, mm, c in zip(df["merchant"], df["memo"], df["category"])]
@@ -641,6 +714,15 @@ def page_tx():
         return
     base = ss["df"]
     view = current_view(base, month)
+    queue = view[view["ตรวจสอบ"] == "⚠️"]
+    if len(queue):
+        st.markdown(f"#### รายการที่ควรตรวจ ({len(queue)})")
+        st.caption("AI ไม่มั่นใจรายการเหล่านี้ ดูรูปสลิปและข้อมูลประกอบก่อนเลือกหมวด "
+                   "ถ้าจำไม่ได้จริง ๆ เลือก “ไม่ทราบ” เก็บไว้ตรวจทีหลังได้ ระบบจะจำหมวดที่คุณยืนยัน และใช้กับผู้รับรายเดิมในครั้งต่อไป")
+        for i, r in queue.head(5).iterrows():
+            review_card(i, r, base)
+        if len(queue) > 5:
+            st.caption(f"แสดง 5 จาก {len(queue)} รายการ เมื่อยืนยันแล้วรายการถัดไปจะขึ้นมาแทน")
     with st.container(border=True):
         c1, c2 = st.columns([2, 1])
         q = c1.text_input("ค้นหา", placeholder="ค้นหาร้านค้า / รายละเอียด", label_visibility="collapsed", key="tx_q")
@@ -702,13 +784,9 @@ def page_budget():
         st.markdown("#### รายได้ต่อเดือน")
         money_input("รายได้ประจำต่อเดือน (บาท)", "income_txt", lambda: ss.get("income", 0),
                     lambda v: ss.__setitem__("income", v), step=1000)
-        modes = ["add", "replace"]
-        mode = st.radio("ถ้ามีสลิปรายรับ ให้นับอย่างไร", modes, index=modes.index(ss.get("income_mode")) if ss.get("income_mode") in modes else 0,
-                        key="income_mode_in", format_func=lambda m: {
-                            "add": "รายได้ประจำที่ตั้งไว้ + เงินเข้าเพิ่มจากสลิป (เช่น เบิกกลางเดือน โบนัส) ไม่ต้องนำเข้าสลิปเงินเดือนที่ตั้งไว้แล้ว",
-                            "replace": "ใช้ยอดจากสลิปรายรับ ถ้าเดือนนั้นมีสลิป (ต้องนำเข้าสลิปรายรับทุกใบ รวมเงินเดือนด้วย)"}[m])
-        ss["income_mode"] = mode
-        st.caption("เลือกอย่างใดอย่างหนึ่งเพื่อไม่ให้นับรายได้ซ้ำ ถ้านำเข้าสลิปเงินเดือนด้วย ให้เลือกแบบที่สอง")
+        st.caption("ใส่เงินเดือนหรือเงินที่ได้ทุกเดือน ระบบนับให้ทุกเดือนอัตโนมัติ "
+                   "ถ้ามีเงินเข้าเพิ่ม (เช่น เบิกกลางเดือน โบนัส) ให้แนบเป็นสลิปรายรับที่หน้านำเข้ารายการ ระบบจะบวกเพิ่มให้ "
+                   "ไม่ต้องแนบสลิปเงินเดือนซ้ำ (ถ้าแนบ ยอดเท่ากับรายได้ประจำจะไม่นับซ้ำ)")
     if df is None:
         income, spent = float(ss["income"]), pd.Series(dtype=float)
         st.info("ตั้งรายได้และงบไว้ก่อน แล้วไปขั้นต่อไป: นำเข้ารายการ")
