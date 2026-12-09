@@ -533,6 +533,51 @@ def review_card(i, r, base):
         c_info.button("ยืนยันรายการนี้", key=f"rv_ok_{i}", on_click=confirm_row, args=(i, sel_key), type="primary")
 
 
+def render_pdf_pages(data, dpi=70, limit=60):
+    """แปลงแต่ละหน้า PDF เป็นรูป เพื่อโชว์คู่กับรายการ ต้องมี pymupdf ถ้าไม่มีจะคืนลิสต์ว่าง"""
+    try:
+        import fitz
+        doc = fitz.open(stream=data, filetype="pdf")
+        if len(doc) > limit:
+            return []
+        return [pg.get_pixmap(dpi=dpi).tobytes("png") for pg in doc]
+    except Exception:
+        return []
+
+
+def slip_gallery(view):
+    """แสดงสลิปทุกรายการ พร้อมข้อมูลที่ AI อ่านได้ แก้หมวดได้ที่การ์ด"""
+    imgs = ss.get("slip_images", {})
+    n_img = sum(1 for _, r in view.iterrows() if str(r.get("source", "")) in imgs)
+    st.caption(f"ทั้งหมด {len(view)} รายการ มีรูปสลิป {n_img} รายการ "
+               "(รายการจาก CSV หรือข้อมูลตัวอย่างไม่มีรูป) เปลี่ยนหมวดที่การ์ดได้เลย")
+    per = 12
+    pages = max((len(view) + per - 1) // per, 1)
+    page_no = 1
+    if pages > 1:
+        page_no = int(st.selectbox("หน้า", list(range(1, pages + 1)), format_func=lambda p: f"หน้า {p} / {pages}",
+                                   key="gal_page", label_visibility="collapsed"))
+    chunk = view.iloc[(page_no - 1) * per: page_no * per]
+    items = list(chunk.iterrows())
+    opts = CATS + [UNSURE]
+    for start in range(0, len(items), 3):
+        cols = st.columns(3)
+        for col, (i, r) in zip(cols, items[start:start + 3]):
+            with col:
+                with st.container(border=True):
+                    src = str(r.get("source", ""))
+                    if src and src in imgs:
+                        st.image(imgs[src], use_container_width=True)
+                    else:
+                        st.caption("ไม่มีรูปสลิป")
+                    flag = f" {r['ตรวจสอบ']}" if r["ตรวจสอบ"] else ""
+                    st.markdown(f"**{r['merchant'] or '(อ่านชื่อไม่ได้)'}**{flag}")
+                    st.caption(f"{baht(float(r['amount']))} • {r['date'] or 'ไม่มีวันที่'}")
+                    key = f"gal_{i}_{r['category']}"
+                    st.selectbox("หมวด", opts, index=opts.index(r["category"]) if r["category"] in opts else 0,
+                                 key=key, label_visibility="collapsed", on_change=confirm_row, args=(i, key))
+
+
 # ---------- หน้า: ภาพรวม ----------
 def page_overview():
     month = header("ภาพรวมการเงิน", "ติดตามรายรับ รายจ่าย และเป้าหมายการออมในที่เดียว", True)
@@ -628,12 +673,22 @@ def page_import():
                     bar = st.progress(0.0, text="กำลังอ่านสลิป...")
                     ss["slip_images"] = {}
                     for n, f in enumerate(files[:30], 1):
-                        got = extract_slips(f.getvalue(), f.type or "application/pdf")
-                        for r_ in got:
-                            r_["source"] = f.name
+                        data, mime = f.getvalue(), (f.type or "application/pdf")
+                        got = extract_slips(data, mime)
+                        if mime.startswith("image/"):
+                            for r_ in got:
+                                r_["source"] = f.name
+                            ss["slip_images"][f.name] = data
+                        else:
+                            pics = render_pdf_pages(data)
+                            for k, r_ in enumerate(got):
+                                if pics and len(pics) == len(got):  # 1 สลิปต่อ 1 หน้า และจำนวนตรงกัน
+                                    key = f"{f.name}#{k + 1}"
+                                    ss["slip_images"][key] = pics[k]
+                                    r_["source"] = key
+                                else:
+                                    r_["source"] = f.name
                         rows += got
-                        if (f.type or "").startswith("image/"):
-                            ss["slip_images"][f.name] = f.getvalue()
                         bar.progress(n / n_files, text=f"อ่านแล้ว {n}/{n_files} ไฟล์")
                     df = normalize(rows)
                     df["category"] = [apply_rules(m, mm) or c for m, mm, c in zip(df["merchant"], df["memo"], df["category"])]
@@ -723,6 +778,10 @@ def page_tx():
             review_card(i, r, base)
         if len(queue) > 5:
             st.caption(f"แสดง 5 จาก {len(queue)} รายการ เมื่อยืนยันแล้วรายการถัดไปจะขึ้นมาแทน")
+    mode = st.radio("มุมมอง", ["ตาราง", "สลิปทั้งหมด"], horizontal=True, key="tx_view", label_visibility="collapsed")
+    if mode == "สลิปทั้งหมด":
+        slip_gallery(view)
+        return
     with st.container(border=True):
         c1, c2 = st.columns([2, 1])
         q = c1.text_input("ค้นหา", placeholder="ค้นหาร้านค้า / รายละเอียด", label_visibility="collapsed", key="tx_q")
